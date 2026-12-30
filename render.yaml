@@ -1,0 +1,34 @@
+# Render Blueprint — Lambverse MCP server (free plan, no card).
+# Deploy: Render dashboard -> New -> Blueprint -> connect repo, or
+# New -> Web Service -> Python, start command below, then set env vars.
+# Secrets are sync:false: Render prompts for them at deploy time;
+# never commit real values here.
+services:
+  - type: web
+    name: lambverse-mcp
+    runtime: python
+    plan: free
+    buildCommand: "true"   # stdlib only, nothing to install
+    startCommand: "python3 server/app.py"
+    healthCheckPath: /health
+    envVars:
+      - key: PYTHON_VERSION
+        value: "3.12.7"
+      # PORT is injected by Render automatically; app.py binds $PORT.
+      - key: PUBLIC_BASE_URL        # Render service URL, e.g. https://lambverse-mcp.onrender.com
+        sync: false
+      - key: MINT_PAGE_URL          # mint site on Cloudflare Pages
+        value: "https://lambverse.xyz/"
+      - key: CONTRACT_ADDRESS       # fill after Base deployment
+        sync: false
+      - key: CHAIN_ID
+        value: "8453"
+      - key: SIGNER_PRIVATE_KEY     # generate on the server side, never in chat/git
+        sync: false
+      - key: X_CLIENT_ID
+        sync: false
+      - key: X_CLIENT_SECRET
+        sync: false
+      - key: X_REDIRECT_URI         # https://<render-host>/auth/x/callback (must match X app Callback URI)
+        sync: false
+      # ALLOW_DEV_X_BYPASS must NOT be set in production.
