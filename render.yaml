@@ -25,10 +25,19 @@ services:
         value: "8453"
       - key: SIGNER_PRIVATE_KEY     # generate on the server side, never in chat/git
         sync: false
+      - key: AUTH_PROVIDER          # github (default, free) or x (paid X API credits)
+        value: "github"
+      - key: GITHUB_CLIENT_ID
+        sync: false
+      - key: GITHUB_CLIENT_SECRET
+        sync: false
+      - key: GITHUB_REDIRECT_URI    # https://<host>/auth/github/callback (must match GitHub OAuth App callback)
+        sync: false
+      # X_* only needed if AUTH_PROVIDER=x (optional, needs paid credits):
       - key: X_CLIENT_ID
         sync: false
       - key: X_CLIENT_SECRET
         sync: false
-      - key: X_REDIRECT_URI         # https://<render-host>/auth/x/callback (must match X app Callback URI)
+      - key: X_REDIRECT_URI         # https://<host>/auth/x/callback (must match X app Callback URI)
         sync: false
       # ALLOW_DEV_X_BYPASS must NOT be set in production.
