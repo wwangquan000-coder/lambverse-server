@@ -145,5 +145,10 @@ def authorization_digest(chain_id: int, contract: str, wallet: str,
     )
     return keccak256(packed)
 
+def account_hash(provider: str, user_id: str) -> bytes:
+    """One-per-account hash bound into the authorization. Provider-prefixed
+    so a GitHub id and an X id can never collide; contract only sees bytes32."""
+    return keccak256((f"{provider}:" + str(user_id)).encode())
+
 def x_account_hash(x_user_id: str) -> bytes:
-    return keccak256(("x:" + str(x_user_id)).encode())
+    return account_hash("x", x_user_id)

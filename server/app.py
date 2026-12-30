@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Lambverse MCP server (streamable HTTP, JSON-RPC 2.0) + X OAuth endpoints.
+"""Lambverse MCP server (streamable HTTP, JSON-RPC 2.0) + OAuth endpoints.
 
 Stdlib only. Run locally:  python3 server/app.py   (listens on :8787)
 
@@ -12,9 +12,13 @@ Environment variables (production values are set on the server only):
   SIGNER_PRIVATE_KEY    32-byte hex. MUST be generated on the production
                         server and kept in env/secret manager; never in chat.
                         If unset, an ephemeral dev key is generated per boot.
-  X_CLIENT_ID / X_CLIENT_SECRET / X_REDIRECT_URI   see x_oauth.py
-  ALLOW_DEV_X_BYPASS    "1" enables a LOCAL-ONLY fake X identity for testing
-                        without X credentials. Never enable in production.
+  AUTH_PROVIDER         "github" (default, free) or "x" (needs paid X API
+                        credits). Only the selected provider's login is live.
+  GITHUB_CLIENT_ID / GITHUB_CLIENT_SECRET / GITHUB_REDIRECT_URI
+                        see github_oauth.py (default provider)
+  X_CLIENT_ID / X_CLIENT_SECRET / X_REDIRECT_URI   see x_oauth.py (optional)
+  ALLOW_DEV_X_BYPASS    "1" enables a LOCAL-ONLY fake identity for testing
+                        without OAuth credentials. Never enable in production.
 """
 import json
 import os
@@ -27,6 +31,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 import ethcrypto
+import github_oauth
 import puzzles as puzzle_mod
 import x_oauth
 
@@ -37,6 +42,14 @@ CONTRACT = os.environ.get("CONTRACT_ADDRESS", "0x0000000000000000000000000000000
 CHAIN_ID = int(os.environ.get("CHAIN_ID", "8453"))
 AUTH_TTL = int(os.environ.get("AUTHORIZATION_TTL_SECONDS", "300"))
 DEV_BYPASS = os.environ.get("ALLOW_DEV_X_BYPASS") == "1"
+AUTH_PROVIDER = os.environ.get("AUTH_PROVIDER", "github").lower()
+if AUTH_PROVIDER not in ("github", "x"):
+    raise ValueError(f"AUTH_PROVIDER must be 'github' or 'x', got {AUTH_PROVIDER!r}")
+AUTH_MODULE = github_oauth if AUTH_PROVIDER == "github" else x_oauth
+AUTH_LABEL = "GitHub" if AUTH_PROVIDER == "github" else "X"
+AUTH_REQUIREMENT = ("account must be >=30 days old with >1 public repos (no follower requirement)"
+                    if AUTH_PROVIDER == "github" else
+                    "account must be >=90 days old with >=10 followers")
 SESSION_TTL = 2 * 3600
 MAX_ATTEMPTS = 50
 
@@ -54,7 +67,7 @@ sessions: dict[str, dict] = {}
 oauth_states: dict[str, dict] = {}  # state -> {session_id, verifier}
 
 
-def _new_session(wallet: str, dev_x_id: str | None) -> dict:
+def _new_session(wallet: str, dev_auth_id: str | None) -> dict:
     sid = secrets.token_urlsafe(24)
     sess = {
         "id": sid,
@@ -63,14 +76,15 @@ def _new_session(wallet: str, dev_x_id: str | None) -> dict:
         "puzzles": puzzle_mod.new_puzzle_set(random.SystemRandom()),
         "solved": [False] * 5,
         "attempts": [0] * 5,
-        "x_user_id": None,
-        "x_eligible": False,
-        "x_note": "X login not completed yet.",
+        "auth_provider": AUTH_PROVIDER,
+        "auth_user_id": None,
+        "auth_eligible": False,
+        "auth_note": f"{AUTH_LABEL} login not completed yet.",
     }
-    if DEV_BYPASS and dev_x_id:
-        sess["x_user_id"] = f"dev:{dev_x_id}"
-        sess["x_eligible"] = True
-        sess["x_note"] = "DEV BYPASS identity (local testing only)."
+    if DEV_BYPASS and dev_auth_id:
+        sess["auth_user_id"] = f"dev:{dev_auth_id}"
+        sess["auth_eligible"] = True
+        sess["auth_note"] = "DEV BYPASS identity (local testing only)."
     sessions[sid] = sess
     return sess
 
@@ -89,10 +103,15 @@ def _status(sess: dict) -> dict:
         "puzzles_solved": sum(sess["solved"]),
         "puzzles_total": 5,
         "solved": {p.name: s for p, s in zip(sess["puzzles"], sess["solved"])},
-        "x_verified": bool(sess["x_user_id"]),
-        "x_eligible": sess["x_eligible"],
-        "x_note": sess["x_note"],
-        "ready_to_claim": all(sess["solved"]) and sess["x_eligible"],
+        "auth_provider": sess["auth_provider"],
+        "auth_verified": bool(sess["auth_user_id"]),
+        "auth_eligible": sess["auth_eligible"],
+        "auth_note": sess["auth_note"],
+        # legacy aliases for older clients
+        "x_verified": bool(sess["auth_user_id"]),
+        "x_eligible": sess["auth_eligible"],
+        "x_note": sess["auth_note"],
+        "ready_to_claim": all(sess["solved"]) and sess["auth_eligible"],
     }
 
 
@@ -101,19 +120,20 @@ def tool_start(args: dict) -> dict:
     wallet = str(args.get("wallet", "")).strip()
     if not WALLET_RE.match(wallet):
         raise ValueError("wallet must be a 0x-prefixed 40-hex-char EVM address.")
-    sess = _new_session(wallet, args.get("dev_x_id"))
+    sess = _new_session(wallet, args.get("dev_auth_id") or args.get("dev_x_id"))
     out = _status(sess)
     out["puzzles"] = [p.public() for p in sess["puzzles"]]
-    if x_oauth.is_configured():
-        out["x_login_url"] = f"{BASE_URL}/auth/x/start?session={sess['id']}"
-        out["next"] = ("Ask your human to open x_login_url and authorize with X "
-                       "(account must be >=90 days old with >=10 followers), "
-                       "solve the 5 puzzles, then call lamb_claim.")
+    if AUTH_MODULE.is_configured():
+        login_url = f"{BASE_URL}/auth/{AUTH_PROVIDER}/start?session={sess['id']}"
+        out["auth_login_url"] = login_url
+        out[f"{AUTH_PROVIDER}_login_url"] = login_url
+        out["next"] = (f"Ask your human to open auth_login_url and authorize with {AUTH_LABEL} "
+                       f"({AUTH_REQUIREMENT}), solve the 5 puzzles, then call lamb_claim.")
     elif DEV_BYPASS:
         out["next"] = "Dev bypass active. Solve the 5 puzzles, then call lamb_claim."
     else:
-        out["next"] = ("X login is not configured on this server yet. "
-                       "Solve the 5 puzzles; claim will unlock once X OAuth is configured.")
+        out["next"] = (f"{AUTH_LABEL} login is not configured on this server yet. "
+                       f"Solve the 5 puzzles; claim will unlock once {AUTH_LABEL} OAuth is configured.")
     out["mint_price_eth"] = "0.001"
     out["chain"] = {"name": "Base", "chain_id": CHAIN_ID}
     return out
@@ -158,11 +178,11 @@ def tool_claim(args: dict) -> dict:
     sess = _get_session(args.get("session"))
     if not all(sess["solved"]):
         raise ValueError(f"Puzzles not finished: {sum(sess['solved'])}/5 solved.")
-    if not sess["x_eligible"] or not sess["x_user_id"]:
-        raise ValueError("X eligibility not verified. " + sess["x_note"])
+    if not sess["auth_eligible"] or not sess["auth_user_id"]:
+        raise ValueError(f"{AUTH_LABEL} eligibility not verified. " + sess["auth_note"])
     expiry = int(time.time()) + AUTH_TTL
     nonce = secrets.token_bytes(32)
-    x_hash = ethcrypto.x_account_hash(sess["x_user_id"])
+    x_hash = ethcrypto.account_hash(sess["auth_provider"], sess["auth_user_id"])
     digest = ethcrypto.authorization_digest(CHAIN_ID, CONTRACT, sess["wallet"], x_hash, expiry, nonce)
     sig = ethcrypto.sign_hash(SIGNER_KEY, ethcrypto.eip191_hash(digest))
     params = {
@@ -189,9 +209,9 @@ def tool_claim(args: dict) -> dict:
 
 
 TOOLS = {
-    "lamb_start": (tool_start, "Start a Lambverse mint session for a wallet address. Returns 5 puzzles and the X login URL.",
+    "lamb_start": (tool_start, "Start a Lambverse mint session for a wallet address. Returns 5 puzzles and the GitHub login URL.",
                     {"type": "object", "properties": {"wallet": {"type": "string", "description": "0x EVM wallet address that will mint"},
-                                                       "dev_x_id": {"type": "string", "description": "Local dev only"}},
+                                                       "dev_auth_id": {"type": "string", "description": "Local dev only"}},
                      "required": ["wallet"]}),
     "lamb_probe": (tool_probe, "Probe a puzzle for hint feedback (e.g. beacon frequency guess).",
                     {"type": "object", "properties": {"session": {"type": "string"}, "puzzle": {"type": "string"}, "guess": {}},
@@ -199,9 +219,9 @@ TOOLS = {
     "lamb_answer": (tool_answer, "Submit an answer for one puzzle.",
                      {"type": "object", "properties": {"session": {"type": "string"}, "puzzle": {"type": "string"}, "answer": {}},
                       "required": ["session", "puzzle", "answer"]}),
-    "lamb_status": (tool_status, "Check session progress (puzzles + X verification).",
+    "lamb_status": (tool_status, "Check session progress (puzzles + GitHub verification).",
                      {"type": "object", "properties": {"session": {"type": "string"}}, "required": ["session"]}),
-    "lamb_claim": (tool_claim, "After all 5 puzzles and X verification, get the short-lived mint authorization link.",
+    "lamb_claim": (tool_claim, "After all 5 puzzles and GitHub verification, get the short-lived mint authorization link.",
                     {"type": "object", "properties": {"session": {"type": "string"}}, "required": ["session"]}),
 }
 
@@ -279,6 +299,9 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/health":
             return self._json(200, {"ok": True, "signer": SIGNER_ADDRESS,
                                     "signer_ephemeral_dev_key": SIGNER_EPHEMERAL,
+                                    "auth_provider": AUTH_PROVIDER,
+                                    "auth_configured": AUTH_MODULE.is_configured(),
+                                    "github_configured": github_oauth.is_configured(),
                                     "x_configured": x_oauth.is_configured(),
                                     "dev_bypass": DEV_BYPASS, "contract": CONTRACT,
                                     "chain_id": CHAIN_ID})
@@ -286,49 +309,62 @@ class Handler(BaseHTTPRequestHandler):
             if WEB_INDEX.exists():
                 return self._send(200, WEB_INDEX.read_bytes(), "text/html; charset=utf-8")
             return self._json(200, {"service": "lambverse", "mcp": "/mcp"})
-        if path == "/auth/x/start":
-            return self._auth_start(qs)
-        if path == "/auth/x/callback":
-            return self._auth_callback(qs)
+        if path in ("/auth/github/start", "/auth/x/start"):
+            return self._auth_start(qs, path.split("/")[2])
+        if path in ("/auth/github/callback", "/auth/x/callback"):
+            return self._auth_callback(qs, path.split("/")[2])
         return self._json(404, {"error": "not found"})
 
-    def _auth_start(self, qs):
-        if not x_oauth.is_configured():
-            return self._send(503, b"X OAuth is not configured on this server yet.", "text/plain")
+    def _auth_start(self, qs, provider):
+        if provider != AUTH_PROVIDER:
+            return self._send(404, f"{provider} login is disabled; this server uses {AUTH_LABEL}.".encode(), "text/plain")
+        if not AUTH_MODULE.is_configured():
+            return self._send(503, f"{AUTH_LABEL} OAuth is not configured on this server yet.".encode(), "text/plain")
         try:
             sess = _get_session(qs.get("session", [""])[0])
         except ValueError as exc:
             return self._send(400, str(exc).encode(), "text/plain")
-        verifier, challenge = x_oauth.make_pkce_pair()
         state = secrets.token_urlsafe(24)
-        oauth_states[state] = {"session_id": sess["id"], "verifier": verifier}
-        url = x_oauth.build_authorize_url(state, challenge)
+        entry = {"session_id": sess["id"]}
+        if provider == "x":  # X uses PKCE; GitHub OAuth Apps do not
+            verifier, challenge = x_oauth.make_pkce_pair()
+            entry["verifier"] = verifier
+            url = x_oauth.build_authorize_url(state, challenge)
+        else:
+            url = github_oauth.build_authorize_url(state)
+        oauth_states[state] = entry
         self.send_response(302)
         self.send_header("Location", url)
         self.end_headers()
 
-    def _auth_callback(self, qs):
+    def _auth_callback(self, qs, provider):
+        if provider != AUTH_PROVIDER:
+            return self._send(404, f"{provider} login is disabled; this server uses {AUTH_LABEL}.".encode(), "text/plain")
         code = qs.get("code", [""])[0]
         state = qs.get("state", [""])[0]
         entry = oauth_states.pop(state, None)
         if not code or not entry:
-            return self._send(400, b"Invalid or expired X login state. Start again from your AI.", "text/plain")
+            return self._send(400, f"Invalid or expired {AUTH_LABEL} login state. Start again from your AI.".encode(), "text/plain")
         try:
             sess = _get_session(entry["session_id"])
-            token = x_oauth.exchange_code(code, entry["verifier"])
-            user = x_oauth.fetch_me(token)
+            if provider == "x":
+                token = x_oauth.exchange_code(code, entry["verifier"])
+                user = x_oauth.fetch_me(token)
+            else:
+                token = github_oauth.exchange_code(code)
+                user = github_oauth.fetch_me(token)
         except Exception as exc:
-            return self._send(502, f"X login failed: {exc}".encode(), "text/plain")
-        eligible, note = x_oauth.check_eligibility(user)
-        sess["x_user_id"] = str(user["id"])
-        sess["x_eligible"] = eligible
-        sess["x_note"] = note
-        msg = ("X account verified. Go back to your AI to finish the puzzles and claim."
-               if eligible else f"X account not eligible: {note}")
+            return self._send(502, f"{AUTH_LABEL} login failed: {exc}".encode(), "text/plain")
+        eligible, note = AUTH_MODULE.check_eligibility(user)
+        sess["auth_user_id"] = str(user["id"])
+        sess["auth_eligible"] = eligible
+        sess["auth_note"] = note
+        msg = (f"{AUTH_LABEL} account verified. Go back to your AI to finish the puzzles and claim."
+               if eligible else f"{AUTH_LABEL} account not eligible: {note}")
         return self._send(200, msg.encode(), "text/plain; charset=utf-8")
-
 
 if __name__ == "__main__":
     print(f"Lambverse MCP server on :{PORT}  signer={SIGNER_ADDRESS} "
-          f"ephemeral={SIGNER_EPHEMERAL} x_configured={x_oauth.is_configured()} dev_bypass={DEV_BYPASS}")
+          f"ephemeral={SIGNER_EPHEMERAL} auth_provider={AUTH_PROVIDER} "
+          f"auth_configured={AUTH_MODULE.is_configured()} dev_bypass={DEV_BYPASS}")
     ThreadingHTTPServer(("0.0.0.0", PORT), Handler).serve_forever()
